@@ -34,3 +34,8 @@ jobs:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
         run: |
           python luckyjet_complet.py
+      - name: Lancer le script
+        env:
+          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+        run: |
+          python luckyjet_complet.py
