@@ -55,6 +55,7 @@ CRASH_BACKOFF_SEC = 3
 MAX_RUNTIME_SEC = int(os.getenv("MAX_RUNTIME_SEC", "1500"))
 
 MULTIPLIER_PATTERN = re.compile(r"\b(\d{1,3}\.\d{2})\s*[xX]?\b")
+INTEREST_KEYWORDS = ("lucky", "jet", "crash", "1wingames", "game", "socket", "ws")
 
 
 def clamp_cote(value: float) -> float:
@@ -104,7 +105,6 @@ def save_flux(state: dict[str, Any]) -> None:
 
 
 def compute_real_metrics(historique: list[float]) -> dict[str, Any]:
-    """Calcule des indicateurs (0-100%) strictement basés sur l'historique réel."""
     total = len(historique)
     if total == 0:
         return {
@@ -138,8 +138,6 @@ def compute_real_metrics(historique: list[float]) -> dict[str, Any]:
         else:
             break
 
-    # Indice de fenêtre (0 à 100%) basé sur la faible fréquence de crashs < 1.20x
-    # et la tenue des cotes >= SAFE_TARGET_THRESHOLD sur les 20 derniers tours réels.
     calm_ratio = max(0.0, 1.0 - (fast_crashes / n_recent))
     sample_factor = min(1.0, total / max(1, MIN_SAMPLE_FOR_STATS))
     raw_score = (0.65 * calm_ratio + 0.35 * taux_safe_recent) * 100.0 * sample_factor
@@ -274,7 +272,7 @@ def record_crash_recovery(state: dict[str, Any], reason: str) -> None:
 
 
 # ==========================================
-# EXTRACTION RÉELLE (PAGE + IFRAMES)
+# EXTRACTION & DIAGNOSTIC RÉSEAU / FRAMES
 # ==========================================
 JS_EXTRACT_CANDIDATES = """
 () => {
@@ -315,12 +313,14 @@ def parse_multipliers(blob: str) -> list[float]:
     return values
 
 
-async def fast_collect_multipliers(page: Any) -> tuple[list[float], int]:
+async def fast_collect_multipliers(page: Any) -> tuple[list[float], list[str]]:
     if page.is_closed():
         raise RuntimeError("La page du navigateur est fermée.")
 
     frames = list(page.frames)
-    frame_count = max(0, len(frames) - 1)
+    frame_urls = [
+        f.url for f in frames[1:] if getattr(f, "url", None)
+    ]
 
     async def read_one_frame(frame: Any) -> list[float]:
         try:
@@ -337,13 +337,33 @@ async def fast_collect_multipliers(page: Any) -> tuple[list[float], int]:
     merged: list[float] = []
     for chunk in results:
         merged.extend(chunk)
-    return merged, frame_count
+    return merged, frame_urls
+
+
+def attach_page_diagnostics(page: Any, observed_urls: list[str]) -> None:
+    """Enregistre les URLs intéressantes (iframes, requêtes, websockets) sans spammer."""
+
+    def record_url(tag: str, url: str) -> None:
+        if not url:
+            return
+        low = url.lower()
+        if tag == "IFRAME" or any(k in low for k in INTEREST_KEYWORDS):
+            entry = f"[{tag}] {url[:140]}"
+            if entry not in observed_urls:
+                observed_urls.append(entry)
+                if len(observed_urls) > 25:
+                    observed_urls.pop(0)
+                log(f"[DIAG] {entry}")
+
+    page.on("frameattached", lambda fr: record_url("IFRAME", fr.url or "about:blank"))
+    page.on("request", lambda req: record_url("REQ", req.url))
+    page.on("websocket", lambda ws: record_url("WS", ws.url))
 
 
 # ==========================================
 # REPRISE APRÈS CRASH NAVIGATEUR
 # ==========================================
-async def configure_page_speed(page: Any) -> None:
+async def configure_page_speed(page: Any, observed_urls: list[str]) -> None:
     page.set_default_timeout(12000)
 
     async def handle_route(route: Any) -> None:
@@ -367,6 +387,7 @@ async def configure_page_speed(page: Any) -> None:
         await page.route("**/*", handle_route)
     except Exception:
         pass
+    attach_page_diagnostics(page, observed_urls)
 
 
 async def reload_or_reopen_page(
@@ -375,6 +396,7 @@ async def reload_or_reopen_page(
     context: Any,
     page: Any,
     state: dict[str, Any],
+    observed_urls: list[str],
     reason: str,
 ) -> tuple[Any, Any, Any]:
     record_crash_recovery(state, reason)
@@ -386,12 +408,12 @@ async def reload_or_reopen_page(
         and not page.is_closed()
     ):
         try:
-            log("[RECOVERY] Reload rapide de la page...")
+            log("[RECOVERY] Reload de la page...")
             await asyncio.wait_for(
-                page.reload(wait_until="commit", timeout=15000),
+                page.reload(wait_until="domcontentloaded", timeout=15000),
                 timeout=18,
             )
-            await configure_page_speed(page)
+            await configure_page_speed(page, observed_urls)
             log("[RECOVERY] Page actualisée.")
             return browser, context, page
         except Exception as exc:
@@ -413,9 +435,9 @@ async def reload_or_reopen_page(
                 ),
             )
             page = await context.new_page()
-            await configure_page_speed(page)
+            await configure_page_speed(page, observed_urls)
             await asyncio.wait_for(
-                page.goto(TARGET_URL, wait_until="commit", timeout=15000),
+                page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=15000),
                 timeout=18,
             )
             log("[RECOVERY] Nouveau contexte et page ouverts.")
@@ -454,9 +476,9 @@ async def reload_or_reopen_page(
         ),
     )
     page = await context.new_page()
-    await configure_page_speed(page)
+    await configure_page_speed(page, observed_urls)
     await asyncio.wait_for(
-        page.goto(TARGET_URL, wait_until="commit", timeout=15000),
+        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=15000),
         timeout=18,
     )
     log("[RECOVERY] Chromium redémarré et page rechargée.")
@@ -474,6 +496,7 @@ async def scrape_loop(state: dict[str, Any], stop_event: asyncio.Event) -> None:
 
     log(f"[SCRAPER] Démarrage réel (headless={HEADLESS}, interval={POLL_INTERVAL_SEC}s)...")
     bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
+    observed_urls: list[str] = []
 
     while not stop_event.is_set():
         if time.monotonic() - start_time > MAX_RUNTIME_SEC:
@@ -500,15 +523,16 @@ async def scrape_loop(state: dict[str, Any], stop_event: asyncio.Event) -> None:
                     ),
                 )
                 page = await context.new_page()
-                await configure_page_speed(page)
+                await configure_page_speed(page, observed_urls)
 
                 log(f"[SCRAPER] Ouverture {TARGET_URL}...")
                 try:
                     await asyncio.wait_for(
-                        page.goto(TARGET_URL, wait_until="commit", timeout=15000),
+                        page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=15000),
                         timeout=18,
                     )
-                    log("[SCRAPER] Connexion page établie.")
+                    await asyncio.sleep(2.0)
+                    log(f"[SCRAPER] Chargé sur URL finale : {page.url}")
                 except Exception as nav_exc:
                     log(f"[SCRAPER] Avertissement navigation: {nav_exc}")
 
@@ -527,7 +551,7 @@ async def scrape_loop(state: dict[str, Any], stop_event: asyncio.Event) -> None:
                         if not browser.is_connected() or page.is_closed():
                             raise RuntimeError("Navigateur déconnecté ou page fermée.")
 
-                        cotes, iframe_count = await asyncio.wait_for(
+                        cotes, frame_urls = await asyncio.wait_for(
                             fast_collect_multipliers(page), timeout=5
                         )
                         consecutive_errors = 0
@@ -562,9 +586,10 @@ async def scrape_loop(state: dict[str, Any], stop_event: asyncio.Event) -> None:
                                     log(f"[TELEGRAM] Envoi alerte impossible: {tg_exc}")
                         elif tick % 15 == 1:
                             title = await asyncio.wait_for(page.title(), timeout=3)
+                            frames_info = ", ".join(frame_urls[:2]) if frame_urls else "aucune"
                             log(
-                                f"[SCRAPER] Tick #{tick} ({elapsed}s) : en attente de nouvelle cote réelle "
-                                f"(hist={len(state['historique_cotes'])}, iframes={iframe_count}, titre='{title}')."
+                                f"[SCRAPER] Tick #{tick} ({elapsed}s) : hist={len(state['historique_cotes'])}, "
+                                f"iframes={len(frame_urls)} ({frames_info}), url='{page.url}', titre='{title}'."
                             )
                     except Exception as loop_exc:
                         consecutive_errors += 1
@@ -580,6 +605,7 @@ async def scrape_loop(state: dict[str, Any], stop_event: asyncio.Event) -> None:
                                 context,
                                 page,
                                 state,
+                                observed_urls,
                                 reason=str(loop_exc),
                             )
 
