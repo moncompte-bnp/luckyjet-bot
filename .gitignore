@@ -1,0 +1,5 @@
+__pycache__/
+*.pyc
+.env
+flux_cotes.json
+historique_cotes.json

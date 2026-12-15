@@ -1,0 +1,152 @@
+<!DOCTYPE html>
+<html lang="fr">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>LuckyJet Auto Radar</title>
+  <script src="https://telegram.org/js/telegram-web-app.js"></script>
+  <style>
+    body {
+      font-family: system-ui, -apple-system, sans-serif;
+      background: #0e131f;
+      color: #f3f6fc;
+      margin: 0;
+      padding: 16px;
+    }
+    .card {
+      background: #171f33;
+      border: 1px solid #293554;
+      border-radius: 14px;
+      padding: 16px;
+      margin-bottom: 12px;
+    }
+    .badge {
+      display: inline-block;
+      padding: 4px 10px;
+      border-radius: 999px;
+      font-size: 12px;
+      font-weight: 700;
+      background: #233863;
+      color: #8ab4ff;
+    }
+    .cible {
+      font-size: 32px;
+      font-weight: 800;
+      margin: 8px 0;
+      color: #5eead4;
+    }
+    .ligne {
+      display: flex;
+      justify-content: space-between;
+      margin: 6px 0;
+      font-size: 14px;
+      color: #cbd5e1;
+    }
+    .cotes {
+      display: flex;
+      flex-wrap: wrap;
+      gap: 6px;
+      margin-top: 8px;
+    }
+    .cote-pill {
+      background: #101726;
+      border: 1px solid #2b395c;
+      border-radius: 8px;
+      padding: 4px 8px;
+      font-size: 12px;
+    }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge" id="statut">AUTO-SYNC ACTIF</span>
+    <div class="cible" id="cible">--.--x</div>
+    <div class="ligne"><span>Assurance :</span><strong id="assurance">--.--x</strong></div>
+    <div class="ligne"><span>Fenêtre :</span><strong id="fenetre">--:--:-- à --:--:--</strong></div>
+    <div class="ligne"><span>Fiabilité estimée :</span><strong id="confiance">--%</strong></div>
+    <div class="ligne"><span>Bilan :</span><strong id="bilan">0✅ / 0❌</strong></div>
+  </div>
+
+  <div class="card">
+    <div style="font-size:13px;color:#94a3b8;">5 derniers tours</div>
+    <div class="cotes" id="cotes"></div>
+  </div>
+
+  <script>
+    const tg = window.Telegram && window.Telegram.WebApp;
+    if (tg) {
+      tg.ready();
+      tg.expand();
+    }
+
+    function calculerEstimation(cotes) {
+      const fenetre = cotes.slice(-15);
+      if (fenetre.length < 6) {
+        return { pret: false, texte: `Attente flux (${fenetre.length}/6)` };
+      }
+      const moy = fenetre.reduce((a, b) => a + b, 0) / fenetre.length;
+      const sorted = [...fenetre].sort((a, b) => a - b);
+      const med = sorted[Math.floor(sorted.length / 2)];
+      const courts = fenetre.slice(-6).filter((x) => x <= 1.30).length;
+      const dernier = fenetre[fenetre.length - 1];
+
+      if (dernier <= 1.10 || courts >= 2 || med < 1.35) {
+        return { pret: false, zonePiege: true, raison: `Zone piège (courts:${courts}, méd:${med.toFixed(2)}x)` };
+      }
+
+      const cible = Math.max(1.60, Math.min(3.20, Number((med * 0.7 + moy * 0.3).toFixed(2))));
+      const assurance = Math.max(1.20, Math.min(1.65, Number((cible * 0.5).toFixed(2))));
+      const confiance = Math.max(55, Math.min(85, Math.round(80 - courts * 8)));
+
+      const debut = new Date(Date.now() + 90 * 1000);
+      const fin = new Date(debut.getTime() + 60 * 1000);
+      const fmt = (d) => d.toTimeString().slice(0, 8);
+
+      return {
+        pret: true,
+        zonePiege: false,
+        cible: cible.toFixed(2) + "x",
+        assurance: assurance.toFixed(2) + "x",
+        fenetre: `${fmt(debut)} - ${fmt(fin)}`,
+        confiance: `${confiance}%`,
+      };
+    }
+
+    async function rafraichir() {
+      try {
+        const res = await fetch("./flux_cotes.json?t=" + Date.now(), { cache: "no-store" });
+        const data = await res.json();
+        const cotes = Array.isArray(data.cotes) ? data.cotes : [];
+
+        const pills = document.getElementById("cotes");
+        pills.innerHTML = "";
+        cotes.slice(-5).reverse().forEach((c) => {
+          const span = document.createElement("span");
+          span.className = "cote-pill";
+          span.textContent = Number(c).toFixed(2) + "x";
+          pills.appendChild(span);
+        });
+
+        const est = calculerEstimation(cotes);
+        if (!est.pret) {
+          document.getElementById("cible").textContent = est.zonePiege ? "PAUSE" : "SCAN...";
+          document.getElementById("assurance").textContent = "--";
+          document.getElementById("fenetre").textContent = est.raison || est.texte;
+          document.getElementById("confiance").textContent = "--";
+          return;
+        }
+
+        document.getElementById("cible").textContent = est.cible;
+        document.getElementById("assurance").textContent = est.assurance;
+        document.getElementById("fenetre").textContent = est.fenetre;
+        document.getElementById("confiance").textContent = est.confiance;
+      } catch (e) {
+        document.getElementById("statut").textContent = "EN ATTENTE DE FLUX";
+      }
+    }
+
+    rafraichir();
+    setInterval(rafraichir, 3000);
+  </script>
+</body>
+</html>
