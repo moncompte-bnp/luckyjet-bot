@@ -5,6 +5,9 @@ on:
   schedule:
     - cron: "0 8 * * *"
 
+permissions:
+  contents: write
+
 jobs:
   run-bot:
     runs-on: ubuntu-latest
@@ -32,10 +35,11 @@ jobs:
       - name: Lancer le script
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
+          CHAT_ID: ${{ secrets.CHAT_ID }}
+          TARGET_URL: "https://1wyvev.life/fr-CI/casino/play/v_1wingames:luckyjet"
+          ORANGE_THRESHOLD: "2.00"
+          BRUSQUE_CRASH_THRESHOLD: "1.20"
+          SAFE_TARGET_THRESHOLD: "1.50"
+          POLL_INTERVAL_SEC: "1.2"
         run: |
           python -u luckyjet_complet.py
-      - name: Lancer le script
-        env:
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-        run: |
-          python luckyjet_complet.py
