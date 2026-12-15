@@ -12,6 +12,12 @@ from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
 
+def log(msg: str) -> None:
+    """Affiche immédiatement un log horodaté sans mise en mémoire tampon."""
+    now = datetime.now().strftime("%H:%M:%S")
+    print(f"[{now}] {msg}", flush=True)
+
+
 # ==========================================
 # CONFIGURATION
 # ==========================================
@@ -22,8 +28,6 @@ MINI_APP_URL = os.getenv(
 ).strip()
 TARGET_URL = os.getenv("TARGET_URL", "https://1win.com").strip()
 
-# Sur GitHub Actions (pas d'écran X11), on force headless=True automatiquement.
-# En local sur PC, tu peux lancer : set HEADLESS=false && python luckyjet_complet.py
 IS_CI = os.getenv("GITHUB_ACTIONS", "").lower() == "true"
 HEADLESS_ENV = os.getenv("HEADLESS", "").strip().lower()
 if HEADLESS_ENV in {"false", "0", "no"} and not IS_CI:
@@ -31,7 +35,7 @@ if HEADLESS_ENV in {"false", "0", "no"} and not IS_CI:
 elif HEADLESS_ENV in {"true", "1", "yes"}:
     HEADLESS = True
 else:
-    HEADLESS = True if IS_CI else True
+    HEADLESS = True
 
 FLUX_FILE = Path("flux_cotes.json")
 MAX_HISTORY = 30
@@ -48,8 +52,8 @@ def load_flux() -> dict[str, Any]:
             data = json.loads(FLUX_FILE.read_text(encoding="utf-8"))
             if isinstance(data, dict):
                 return data
-        except Exception:
-            pass
+        except Exception as exc:
+            log(f"[FLUX] Lecture impossible ({FLUX_FILE}): {exc}")
     return {
         "statut": "EN ATTENTE DE FLUX",
         "derniere_cote": None,
@@ -77,7 +81,6 @@ def register_multiplier(state: dict[str, Any], value: float) -> bool:
     tours.append(round(value, 2))
     tours = tours[-MAX_HISTORY:]
 
-    # Calcul simple d'indicateurs de suivi
     above_150 = sum(1 for x in tours if x >= 1.50)
     fiabilite = f"{round((above_150 / len(tours)) * 100)}%" if tours else "--%"
     assurance = f"{min(1.50, max(1.10, round(value * 0.75, 2))):.2f}X"
@@ -93,10 +96,9 @@ def register_multiplier(state: dict[str, Any], value: float) -> bool:
 
 
 # ==========================================
-# SCRAPER PLAYWRIGHT (COMPATIBLE LINUX/CI)
+# SCRAPER PLAYWRIGHT (TIMEOUTS COURTS)
 # ==========================================
 def extract_multipliers_from_text(raw_text: str) -> list[float]:
-    # Cherche des cotes du type 1.45x, 2.30X, 12.04x
     matches = re.findall(r"\b(\d{1,4}\.\d{2})\s*[xX]\b", raw_text)
     values: list[float] = []
     for m in matches:
@@ -118,58 +120,98 @@ async def scrape_loop(state: dict[str, Any], stop_event: asyncio.Event) -> None:
     if os.name != "nt":
         launch_args.append("--no-sandbox")
 
-    async with async_playwright() as p:
-        browser = await p.chromium.launch(headless=HEADLESS, args=launch_args)
-        context = await browser.new_context(
-            viewport={"width": 1280, "height": 720},
-            user_agent=(
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-                "AppleWebKit/537.36 (KHTML, like Gecko) "
-                "Chrome/124.0.0.0 Safari/537.36"
-            ),
-        )
-        page = await context.new_page()
+    log(f"[SCRAPER] Initialisation Playwright (headless={HEADLESS})...")
+    browser = None
+    context = None
 
-        try:
-            await page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=45000)
-        except Exception as exc:
-            print(f"[SCRAPER] Avertissement chargement initial ({TARGET_URL}): {exc}")
+    try:
+        async with async_playwright() as p:
+            log("[SCRAPER] Lancement de Chromium...")
+            browser = await asyncio.wait_for(
+                p.chromium.launch(headless=HEADLESS, args=launch_args),
+                timeout=30,
+            )
+            log("[SCRAPER] Chromium lancé avec succès.")
 
-        bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
+            context = await browser.new_context(
+                viewport={"width": 1280, "height": 720},
+                user_agent=(
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) "
+                    "Chrome/124.0.0.0 Safari/537.36"
+                ),
+            )
+            page = await context.new_page()
+            page.set_default_timeout(15000)
 
-        while not stop_event.is_set():
-            if time.monotonic() - start_time > MAX_RUNTIME_SEC:
-                print("[SCRAPER] Temps maximum de session atteint, arrêt propre.")
-                stop_event.set()
-                break
-
+            log(f"[SCRAPER] Navigation vers {TARGET_URL}...")
             try:
-                body_text = await page.inner_text("body")
-                found = extract_multipliers_from_text(body_text)
-                if found:
-                    latest = found[-1]
-                    changed = register_multiplier(state, latest)
-                    if changed and bot and CHAT_ID:
-                        msg = (
-                            f"🚀 *Nouvelle cote détectée* : *{latest:.2f}x*\n"
-                            f"🛡️ Assurance : `{state['assurance']}`\n"
-                            f"📊 Bilan : `{state['bilan']}` ({state['fiabilite']})"
-                        )
-                        try:
-                            await bot.send_message(
-                                chat_id=CHAT_ID,
-                                text=msg,
-                                parse_mode="Markdown",
-                            )
-                        except Exception as mail_exc:
-                            print(f"[TELEGRAM] Envoi alerte impossible: {mail_exc}")
-            except Exception as loop_exc:
-                print(f"[SCRAPER] Erreur de lecture: {loop_exc}")
+                await asyncio.wait_for(
+                    page.goto(TARGET_URL, wait_until="domcontentloaded", timeout=20000),
+                    timeout=25,
+                )
+                log("[SCRAPER] Page chargée.")
+            except Exception as exc:
+                log(f"[SCRAPER] Avertissement chargement {TARGET_URL}: {exc}")
 
-            await asyncio.sleep(POLL_INTERVAL_SEC)
+            bot = Bot(token=BOT_TOKEN) if BOT_TOKEN else None
+            tick = 0
 
-        await context.close()
-        await browser.close()
+            while not stop_event.is_set():
+                elapsed = int(time.monotonic() - start_time)
+                if elapsed > MAX_RUNTIME_SEC:
+                    log(f"[SCRAPER] Limite de temps atteinte ({elapsed}s), arrêt propre.")
+                    stop_event.set()
+                    break
+
+                tick += 1
+                try:
+                    body_text = await asyncio.wait_for(
+                        page.inner_text("body"), timeout=10
+                    )
+                    found = extract_multipliers_from_text(body_text)
+                    if found:
+                        latest = found[-1]
+                        changed = register_multiplier(state, latest)
+                        if changed:
+                            log(f"[SCRAPER] Nouvelle cote détectée : {latest:.2f}x")
+                            if bot and CHAT_ID:
+                                msg = (
+                                    f"🚀 *Nouvelle cote détectée* : *{latest:.2f}x*\n"
+                                    f"🛡️ Assurance : `{state['assurance']}`\n"
+                                    f"📊 Bilan : `{state['bilan']}` ({state['fiabilite']})"
+                                )
+                                try:
+                                    await asyncio.wait_for(
+                                        bot.send_message(
+                                            chat_id=CHAT_ID,
+                                            text=msg,
+                                            parse_mode="Markdown",
+                                        ),
+                                        timeout=10,
+                                    )
+                                except Exception as tg_exc:
+                                    log(f"[TELEGRAM] Envoi alerte impossible: {tg_exc}")
+                    elif tick % 6 == 1:
+                        log(f"[SCRAPER] Tick #{tick} ({elapsed}s) : aucune cote détectée.")
+                except Exception as loop_exc:
+                    log(f"[SCRAPER] Erreur tick #{tick}: {loop_exc}")
+
+                await asyncio.sleep(POLL_INTERVAL_SEC)
+    except Exception as fatal_exc:
+        log(f"[SCRAPER] Erreur critique : {fatal_exc}")
+    finally:
+        if context is not None:
+            try:
+                await asyncio.wait_for(context.close(), timeout=5)
+            except Exception:
+                pass
+        if browser is not None:
+            try:
+                await asyncio.wait_for(browser.close(), timeout=5)
+            except Exception:
+                pass
+        log("[SCRAPER] Ressources navigateur fermées.")
 
 
 # ==========================================
@@ -211,6 +253,7 @@ async def cmd_status(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
 
 
 async def main() -> None:
+    log("[BOT] Démarrage de luckyjet_complet.py...")
     if not BOT_TOKEN:
         raise ValueError(
             "La variable d'environnement BOT_TOKEN est manquante. "
@@ -219,6 +262,7 @@ async def main() -> None:
 
     state = load_flux()
     save_flux(state)
+    log("[BOT] Fichier flux_cotes.json initialisé.")
 
     app = Application.builder().token(BOT_TOKEN).build()
     app.add_handler(CommandHandler("start", cmd_start))
@@ -227,22 +271,31 @@ async def main() -> None:
     stop_event = asyncio.Event()
     scraper_task = asyncio.create_task(scrape_loop(state, stop_event))
 
-    await app.initialize()
-    await app.start()
-    await app.updater.start_polling(drop_pending_updates=True)
-
-    print(f"[BOT] Démarré (HEADLESS={HEADLESS}, IS_CI={IS_CI}).")
+    log("[BOT] Initialisation du bot Telegram...")
+    await asyncio.wait_for(app.initialize(), timeout=20)
+    await asyncio.wait_for(app.start(), timeout=20)
+    await asyncio.wait_for(
+        app.updater.start_polling(drop_pending_updates=True), timeout=20
+    )
+    log(f"[BOT] Bot prêt et en écoute (HEADLESS={HEADLESS}, IS_CI={IS_CI}).")
 
     try:
         while not stop_event.is_set():
             await asyncio.sleep(2)
     finally:
+        log("[BOT] Arrêt en cours...")
         stop_event.set()
-        await scraper_task
-        await app.updater.stop()
-        await app.stop()
-        await app.shutdown()
-        print("[BOT] Arrêt propre effectué.")
+        try:
+            await asyncio.wait_for(scraper_task, timeout=15)
+        except Exception as exc:
+            log(f"[BOT] Fin tâche scraper: {exc}")
+        try:
+            await asyncio.wait_for(app.updater.stop(), timeout=10)
+            await asyncio.wait_for(app.stop(), timeout=10)
+            await asyncio.wait_for(app.shutdown(), timeout=10)
+        except Exception as exc:
+            log(f"[BOT] Avertissement arrêt Telegram: {exc}")
+        log("[BOT] Arrêt propre effectué.")
 
 
 if __name__ == "__main__":
